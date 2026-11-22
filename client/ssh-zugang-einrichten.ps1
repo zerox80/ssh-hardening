@@ -107,6 +107,10 @@ function Set-SecretClipboard([string] $text) {
         $options.IsAllowedInHistory = $false
         $options.IsRoamable = $false
         $done = [Windows.ApplicationModel.DataTransfer.Clipboard]::SetContentWithOptions($package, $options)
+        # Ohne Flush liefert Windows den Text erst auf Anfrage über die Nachrichtenschleife dieses
+        # Prozesses aus. Die steht still, solange das Skript bei Read-Host wartet – Bitwarden und
+        # jedes andere Programm bekämen nichts. Flush legt den Text sofort ab, die Optionen bleiben.
+        if ($done) { [Windows.ApplicationModel.DataTransfer.Clipboard]::Flush() }
         if ($done -and ((Get-Clipboard -Raw) -eq $text)) { return "ohne Verlauf und ohne Cloud-Synchronisierung" }
     } catch { }
     Set-Clipboard -Value $text

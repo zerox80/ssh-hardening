@@ -37,7 +37,7 @@ jobs:
         shell: pwsh
         run: |
           Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
-          $findings = foreach ($f in 'client/ssh-zugang-einrichten.ps1', 'tests/windows-acl.ps1', 'tests/windows-import.ps1') {
+          $findings = foreach ($f in 'client/ssh-zugang-einrichten.ps1', 'tests/windows-acl.ps1', 'tests/windows-import.ps1', 'tests/windows-clipboard.ps1') {
             Invoke-ScriptAnalyzer -Path $f -Severity Error
           }
           $findings | Format-Table -AutoSize
@@ -51,6 +51,9 @@ jobs:
       - name: Schlüssel aus der Zwischenablage (PowerShell 7)
         shell: pwsh
         run: .\tests\windows-import.ps1
+      - name: Schlüssel für Bitwarden in die Zwischenablage
+        shell: powershell
+        run: .\tests\windows-clipboard.ps1
 
   macos:
     name: macOS-Client (Bash 3.2)
