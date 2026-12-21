@@ -8,8 +8,8 @@
      eingetragen, ist danach kein Passwort nötig – auch nicht bei gehärteten Servern.
   1. Nutzt einen vorhandenen SSH-Schlüssel oder erzeugt einen neuen (ed25519).
   2. Trägt den öffentlichen Schlüssel auf dem Server ein – nur wenn nötig, dafür EINMAL das Server-Passwort.
-     Lässt der Server root nicht per Passwort herein, geht es über einen Benutzer mit sudo-Rechten
-     (-SudoUser oder Rückfrage); root darf sich danach per Schlüssel anmelden.
+     Für root fragt es zuerst nach einem Benutzer mit sudo-Rechten (oder -SudoUser) und trägt den
+     Schlüssel darüber ein – root darf sich danach per Schlüssel anmelden.
   3. Prüft, ob die Anmeldung jetzt ohne Passwort klappt.
   4. Legt in %USERPROFILE%\.ssh\config Kurznamen an: danach genügt "ssh <hostname>" – oder ein
      eigener Name, nach dem das Skript fragt (oder -Alias).
@@ -370,6 +370,14 @@ if ($first.Code -eq 0 -and $first.Lines -contains "schluessel-ok") {
     $check = $first.Lines
 } else {
     $installed = $false
+    # root: Debian/Ubuntu lassen root ab Werk nicht per Passwort herein – darum zuerst nach einem
+    # Benutzer mit sudo-Rechten fragen statt nach einem root-Passwort, das sowieso abgelehnt würde.
+    if (-not $SudoUser -and $User -eq "root" -and (Test-Interactive)) {
+        Write-Host ""
+        Write-Host "root darf sich auf vielen Servern nicht per Passwort anmelden (Standard bei Debian/Ubuntu)."
+        Write-Host "Dann kommt der Schlüssel über einen Benutzer mit sudo-Rechten zu root – root darf sich danach per Schlüssel anmelden."
+        $SudoUser = "$(Read-Host "Benutzer mit sudo-Rechten auf $Server (Enter = mit dem root-Passwort versuchen)")".Trim()
+    }
     if (-not $SudoUser) {
         # -------------------------------------------------------- 3. Auf den Server kopieren
         Write-Step "Öffentlichen Schlüssel auf $target eintragen"

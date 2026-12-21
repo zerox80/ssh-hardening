@@ -20,8 +20,8 @@ Das Client-Skript
    oder ein **eigener Name**, nach dem das Skript fragt (Enter übernimmt den Hostnamen),
 5. legt auf Wunsch den privaten Schlüssel für **Bitwarden** in die Zwischenablage (siehe unten).
 
-Lässt der Server **root** nicht per Passwort herein (Standard bei Debian/Ubuntu), fragt das Skript nach
-einem Benutzer mit sudo-Rechten und trägt den Schlüssel darüber ein – siehe [Als root anmelden](#als-root-anmelden-z-b-für-agents).
+Für **root** fragt das Skript zuerst nach einem Benutzer mit sudo-Rechten und trägt den Schlüssel darüber
+ein – Debian/Ubuntu lassen root ab Werk nicht per Passwort herein. Siehe [Als root anmelden](#als-root-anmelden-z-b-für-agents).
 
 Es lässt sich gefahrlos wiederholen: kein doppelter Eintrag, und ist der Schlüssel schon da, wird
 nicht nach dem Passwort gefragt.
@@ -110,8 +110,12 @@ die ssh erwartet, und prüft ihn, bevor es etwas speichert.
 ### Als root anmelden (z. B. für Agents)
 
 Debian und Ubuntu lassen root ab Werk nicht mit Passwort herein (`PermitRootLogin prohibit-password`) –
-auch wenn das Passwort stimmt, kommt nur `Permission denied`. Mit `-User root` bzw. `-u root` fragt das
-Skript dann nach einem **Benutzer mit sudo-Rechten** und trägt den Schlüssel darüber bei root ein:
+auch wenn das Passwort stimmt, kommt nur `Permission denied`. Gibst du als Benutzer `root` an, fragt
+das Skript darum zuerst nach einem **Benutzer mit sudo-Rechten** (dein normaler Login auf dem Server) und
+trägt den Schlüssel darüber bei root ein. Enter versucht es stattdessen mit dem root-Passwort; klappt
+das nicht, fragt es noch einmal nach dem sudo-Benutzer.
+
+Ohne Rückfragen geht es mit `-SudoUser` bzw. `-S`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File $f -Server SERVER -User root -SudoUser BENUTZER
@@ -121,7 +125,7 @@ powershell -ExecutionPolicy Bypass -File $f -Server SERVER -User root -SudoUser 
 bash /tmp/ssh-zugang-einrichten.sh -s SERVER -u root -S BENUTZER
 ```
 
-Mit `-SudoUser` bzw. `-S` fragt das Skript gar nicht erst nach dem root-Passwort. Erlaubt der Server
+Erlaubt der Server
 root überhaupt nicht (`PermitRootLogin no`), legt es `/etc/ssh/sshd_config.d/00-root-login.conf` mit
 `PermitRootLogin prohibit-password` an – root darf sich danach per **Schlüssel** anmelden, nie per
 Passwort. Danach genügt `ssh root@SERVER` bzw. der Kurzname, auch für Agents und Skripte.
