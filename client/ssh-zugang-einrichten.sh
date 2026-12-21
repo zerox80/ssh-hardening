@@ -7,8 +7,8 @@
 #      Bitwarden) und leert sie danach. Ist der Schlüssel auf dem Server eingetragen, ist kein Passwort nötig.
 #   1. Nutzt einen vorhandenen SSH-Schlüssel oder erzeugt einen neuen (ed25519).
 #   2. Trägt den öffentlichen Schlüssel auf dem Server ein – nur wenn nötig, dafür EINMAL das Passwort.
-#      Lässt der Server root nicht per Passwort herein, geht es über einen Benutzer mit sudo-Rechten
-#      (-S oder Rückfrage); root darf sich danach per Schlüssel anmelden.
+#      Für root fragt es zuerst nach einem Benutzer mit sudo-Rechten (oder -S) und trägt den
+#      Schlüssel darüber ein – root darf sich danach per Schlüssel anmelden.
 #   3. Prüft, ob die Anmeldung jetzt ohne Passwort klappt.
 #   4. Legt in ~/.ssh/config Kurznamen an: danach genügt "ssh <hostname>" – oder ein eigener Name,
 #      nach dem das Skript fragt (oder -a).
@@ -317,6 +317,14 @@ if (( first_code == 0 )) && grep -qx "schluessel-ok" <<<"$first"; then
   out="$first"
 else
   installed=0
+  # root: Debian/Ubuntu lassen root ab Werk nicht per Passwort herein – darum zuerst nach einem
+  # Benutzer mit sudo-Rechten fragen statt nach einem root-Passwort, das sowieso abgelehnt würde.
+  if [[ -z "$sudo_user" && "$user_name" == root ]] && interactive; then
+    echo ""
+    echo "root darf sich auf vielen Servern nicht per Passwort anmelden (Standard bei Debian/Ubuntu)."
+    echo "Dann kommt der Schlüssel über einen Benutzer mit sudo-Rechten zu root – root darf sich danach per Schlüssel anmelden."
+    read -r -p "Benutzer mit sudo-Rechten auf $server (Enter = mit dem root-Passwort versuchen): " sudo_user || sudo_user=""
+  fi
   if [[ -z "$sudo_user" ]]; then
     # ---------------------------------------------------------- 3. Auf den Server kopieren
     step "Öffentlichen Schlüssel auf $target eintragen"
