@@ -8,8 +8,11 @@
      eingetragen, ist danach kein Passwort nötig – auch nicht bei gehärteten Servern.
   1. Nutzt einen vorhandenen SSH-Schlüssel oder erzeugt einen neuen (ed25519).
   2. Trägt den öffentlichen Schlüssel auf dem Server ein – nur wenn nötig, dafür EINMAL das Server-Passwort.
+     Lässt der Server root nicht per Passwort herein, geht es über einen Benutzer mit sudo-Rechten
+     (-SudoUser oder Rückfrage); root darf sich danach per Schlüssel anmelden.
   3. Prüft, ob die Anmeldung jetzt ohne Passwort klappt.
-  4. Legt in %USERPROFILE%\.ssh\config Kurznamen an: danach genügt "ssh <hostname>".
+  4. Legt in %USERPROFILE%\.ssh\config Kurznamen an: danach genügt "ssh <hostname>" – oder ein
+     eigener Name, nach dem das Skript fragt (oder -Alias).
   5. Auf Wunsch: privaten Schlüssel für Bitwarden in die Zwischenablage (ohne Verlauf), danach geleert.
 
   Funktioniert mit frischen und mit schon eingerichteten Servern und lässt sich gefahrlos wiederholen.
@@ -22,14 +25,22 @@
 .EXAMPLE
   # Neuer PC: in Bitwarden den privaten Schlüssel kopieren, dann
   .\ssh-zugang-einrichten.ps1 -Server server.example.org -User admin -Import
+.EXAMPLE
+  # Als root anmelden (z. B. für Agents), obwohl der Server root kein Passwort erlaubt:
+  # der Schlüssel kommt über den Benutzer "admin" (sudo) zu root.
+  .\ssh-zugang-einrichten.ps1 -Server 192.0.2.10 -User root -SudoUser admin -Alias agents
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Server,
     [Parameter(Mandatory)] [string] $User,
     [ValidateRange(1, 65535)] [int] $Port = 22,
-    # Zusätzliche Kurznamen; der echte Hostname des Servers und die Adresse kommen automatisch dazu.
+    # Eigene Kurznamen; der echte Hostname des Servers und die Adresse kommen automatisch dazu.
+    # Ohne -Alias fragt das Skript im Terminal nach einem Namen.
     [string[]] $Alias = @(),
+    # Schlüssel über diesen Benutzer (mit sudo-Rechten) eintragen statt mit dem Passwort von -User –
+    # z. B. für root, wenn der Server root nicht per Passwort hereinlässt.
+    [string] $SudoUser = "",
     [string] $KeyName = "id_ed25519",
     # Privaten Schlüssel aus der Zwischenablage übernehmen (z. B. aus Bitwarden). Ohne den Schalter
     # fragt das Skript nach, wenn noch kein Schlüssel da ist und die Zwischenablage einen enthält.
@@ -155,6 +166,101 @@ function Get-ClipboardPrivateKey {
     return ConvertTo-PrivateKeyText "$text"
 }
 
+# Läuft auf dem Server als root (über sudo): trägt den Schlüssel für @USER@ ein und erlaubt root, falls
+# nötig, die Anmeldung per Schlüssel (PermitRootLogin prohibit-password – nie per Passwort).
+# Gleicher Text wie in ssh-zugang-einrichten.sh. Alles steckt in main(), damit sh das Skript ganz gelesen
+# hat, bevor etwas läuft – es kommt über die Standardeingabe.
+$SudoScript = @'
+set -e
+root_login() {
+  "$sshd" -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null | awk 'tolower($1) == "permitrootlogin" { print $2 }'
+}
+main() {
+  u='@USER@'
+  k=$(echo '@KEY64@' | base64 -d)
+  h=$(getent passwd "$u" | cut -d: -f6)
+  if [ -z "$h" ]; then echo "ABBRUCH: Benutzer $u gibt es auf dem Server nicht." >&2; exit 1; fi
+  f="$h/.ssh/authorized_keys"
+  umask 077
+  mkdir -p "$h/.ssh"
+  touch "$f"
+  if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then echo >> "$f"; fi
+  grep -qxF -e "$k" "$f" || printf '%s\n' "$k" >> "$f"
+  chmod 700 "$h/.ssh"
+  chmod 600 "$f"
+  chown "$u:$(id -gn "$u")" "$h/.ssh" "$f"
+  if command -v restorecon >/dev/null 2>&1; then restorecon -R "$h/.ssh" || true; fi
+  echo "Schlüssel für $u eingetragen."
+  [ "$u" = root ] || return 0
+  sshd=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
+  case "$(root_login)" in
+    yes|prohibit-password|without-password) echo "root darf sich per Schlüssel anmelden."; return 0 ;;
+  esac
+  conf=/etc/ssh/sshd_config.d/00-root-login.conf
+  mkdir -p /etc/ssh/sshd_config.d
+  printf '%s\n' '# Angelegt von ssh-zugang-einrichten (ssh-hardening): root darf sich per Schlüssel anmelden.' 'PermitRootLogin prohibit-password' > "$conf"
+  if ! "$sshd" -t; then
+    rm -f "$conf"
+    echo "ABBRUCH: sshd -t meldet Fehler – $conf wieder entfernt." >&2
+    exit 1
+  fi
+  case "$(root_login)" in
+    yes|prohibit-password|without-password) ;;
+    *)
+      rm -f "$conf"
+      echo "ABBRUCH: root bleibt gesperrt (PermitRootLogin $(root_login)). Vermutlich fehlt in /etc/ssh/sshd_config die Zeile 'Include /etc/ssh/sshd_config.d/*.conf' oder ein Match-Block setzt den Wert – dort 'PermitRootLogin prohibit-password' eintragen." >&2
+      exit 1 ;;
+  esac
+  if command -v systemctl >/dev/null 2>&1; then
+    for s in ssh sshd; do
+      if systemctl is-active --quiet "$s"; then
+        systemctl reload "$s" || systemctl restart "$s" || echo "Achtung: $s ließ sich nicht neu laden." >&2
+        break
+      fi
+    done
+  else
+    service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || echo "Achtung: sshd bitte von Hand neu laden." >&2
+  fi
+  echo "root darf sich jetzt per Schlüssel anmelden ($conf)."
+}
+main </dev/null
+'@
+
+# Was an der Server-Konsole hilft, wenn root nicht per Passwort herein darf und es keinen sudo-Benutzer gibt.
+function Get-RootConsoleHint {
+    return @'
+Ohne sudo-Benutzer: auf dem Server an der Konsole als root ausführen, danach dieses Skript erneut starten:
+  passwd root      # nur falls root kein Passwort hat oder du es nicht kennst
+  printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > /etc/ssh/sshd_config.d/00-root-login.conf
+  sshd -t && (systemctl reload ssh || systemctl reload sshd)
+Mit einem Benutzer mit sudo-Rechten geht es ohne Konsole: -SudoUser NAME
+'@
+}
+
+# Schlüssel über einen anderen Benutzer mit sudo-Rechten für $User eintragen. Das Skript für den Server
+# reist Base64-kodiert in der Befehlszeile: keine Anführungszeichen (Windows PowerShell 5.1 reicht sie
+# nicht sauber weiter), und die Standardeingabe bleibt frei für die Passwortabfrage von sudo.
+function Install-KeyViaSudo([string] $helper) {
+    $namePattern = '^[A-Za-z0-9._][A-Za-z0-9._-]*$'
+    if ($helper -notmatch $namePattern) { Stop-WithError "Ungültiger Benutzername für -SudoUser: '$helper'" }
+    if ($User -notmatch $namePattern) { Stop-WithError "Benutzername '$User' lässt sich über sudo nicht eintragen." }
+    if ($helper -eq $User) { Stop-WithError "-SudoUser muss ein anderer Benutzer sein als -User." }
+    $keyLine = (($publicKey -split "`n")[0]).Trim()
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    $remoteScript = ($SudoScript -replace "`r", "").Replace("@USER@", $User).Replace("@KEY64@", [Convert]::ToBase64String($utf8.GetBytes($keyLine)))
+    $encoded = [Convert]::ToBase64String($utf8.GetBytes($remoteScript))
+    Write-Step "Schlüssel über $helper@$Server (sudo) für $User eintragen"
+    Write-Host "Jetzt das Passwort von $helper eingeben, falls gefragt – erst für die Anmeldung, dann für sudo."
+    # -i: hat der Helfer denselben Schlüssel schon, klappt seine Anmeldung ohne Passwort.
+    & ssh @baseOptions -t -i $key "$helper@$Server" "echo $encoded | base64 -d | sudo sh"
+    if ($LASTEXITCODE -ne 0) {
+        Stop-WithError ("Eintragen über $helper fehlgeschlagen. Häufige Gründe: falsches Passwort, $helper hat keine " +
+            "sudo-Rechte (Debian/Ubuntu: usermod -aG sudo $helper, Fedora/RHEL: usermod -aG wheel $helper) oder die Meldung darüber.")
+    }
+    # sshd hat eventuell gerade neu geladen
+    Start-Sleep -Seconds 1
+}
+
 # ---------------------------------------------------------------- OpenSSH vorhanden?
 Write-Step "OpenSSH-Client prüfen"
 foreach ($tool in "ssh", "ssh-keygen") {
@@ -263,20 +369,36 @@ if ($first.Code -eq 0 -and $first.Lines -contains "schluessel-ok") {
     Write-Host "Der Schlüssel ist auf dem Server schon eingetragen – kein Passwort nötig." -ForegroundColor Green
     $check = $first.Lines
 } else {
-    # ------------------------------------------------------------ 3. Auf den Server kopieren
-    Write-Step "Öffentlichen Schlüssel auf $target eintragen"
-    Write-Host "Jetzt das PASSWORT des Server-Benutzers eingeben (nur dieses eine Mal):"
-    # Ohne doppelte Anführungszeichen, weil Windows PowerShell 5.1 sie an Programme nicht sauber weiterreicht.
-    # Der Schlüssel kommt über die Standardeingabe; Windows-Zeilenenden werden entfernt, doppelte Einträge vermieden.
-    $remote = 'umask 077; mkdir -p ~/.ssh; tr -d ''\r'' > ~/.ssh/.ssh-hardening-neu; touch ~/.ssh/authorized_keys; ' +
-              'grep -qxFf ~/.ssh/.ssh-hardening-neu ~/.ssh/authorized_keys || cat ~/.ssh/.ssh-hardening-neu >> ~/.ssh/authorized_keys; ' +
-              'rm -f ~/.ssh/.ssh-hardening-neu; chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys; ' +
-              'command -v restorecon >/dev/null 2>&1 && restorecon -R ~/.ssh; echo eingetragen'
-    $publicKey | & ssh @baseOptions -o PubkeyAuthentication=no -o PreferredAuthentications=keyboard-interactive,password $target $remote
-    if ($LASTEXITCODE -ne 0) {
-        Stop-WithError ("Eintragen fehlgeschlagen. Häufige Gründe: falsches Passwort oder Benutzer; der Server erlaubt " +
-            "keine Passwörter mehr (dann den Schlüssel über einen bestehenden Zugang oder die Konsole eintragen).")
+    $installed = $false
+    if (-not $SudoUser) {
+        # -------------------------------------------------------- 3. Auf den Server kopieren
+        Write-Step "Öffentlichen Schlüssel auf $target eintragen"
+        Write-Host "Jetzt das PASSWORT des Server-Benutzers eingeben (nur dieses eine Mal):"
+        # Ohne doppelte Anführungszeichen, weil Windows PowerShell 5.1 sie an Programme nicht sauber weiterreicht.
+        # Der Schlüssel kommt über die Standardeingabe; Windows-Zeilenenden werden entfernt, doppelte Einträge vermieden.
+        $remote = 'umask 077; mkdir -p ~/.ssh; tr -d ''\r'' > ~/.ssh/.ssh-hardening-neu; touch ~/.ssh/authorized_keys; ' +
+                  'grep -qxFf ~/.ssh/.ssh-hardening-neu ~/.ssh/authorized_keys || cat ~/.ssh/.ssh-hardening-neu >> ~/.ssh/authorized_keys; ' +
+                  'rm -f ~/.ssh/.ssh-hardening-neu; chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys; ' +
+                  'command -v restorecon >/dev/null 2>&1 && restorecon -R ~/.ssh; echo eingetragen'
+        $publicKey | & ssh @baseOptions -o PubkeyAuthentication=no -o PreferredAuthentications=keyboard-interactive,password $target $remote
+        if ($LASTEXITCODE -eq 0) {
+            $installed = $true
+        } elseif ($User -ne "root") {
+            Stop-WithError ("Eintragen fehlgeschlagen. Häufige Gründe: falsches Passwort oder Benutzer; der Server erlaubt " +
+                "keine Passwörter mehr (dann den Schlüssel über einen bestehenden Zugang oder die Konsole eintragen).")
+        } else {
+            # Debian/Ubuntu lassen root ab Werk nicht per Passwort herein (PermitRootLogin prohibit-password).
+            Write-Host ""
+            Write-Host ("root kam nicht mit Passwort herein: entweder war das Passwort falsch, oder der Server erlaubt root " +
+                "keine Anmeldung per Passwort (Standard bei Debian/Ubuntu).") -ForegroundColor Yellow
+            Write-Host "Ausweg: den Schlüssel über einen Benutzer mit sudo-Rechten für root eintragen. root darf sich danach per Schlüssel anmelden."
+            if (Test-Interactive) {
+                $SudoUser = "$(Read-Host "Benutzer mit sudo-Rechten auf $Server (Enter = abbrechen)")".Trim()
+            }
+            if (-not $SudoUser) { Stop-WithError ("Schlüssel für root nicht eingetragen.`n" + (Get-RootConsoleHint)) }
+        }
     }
+    if (-not $installed) { Install-KeyViaSudo $SudoUser }
 
     # ------------------------------------------------------------ 4. Testen
     Write-Step "Anmeldung ohne Passwort testen"
@@ -293,6 +415,19 @@ $remoteHost = $check | Where-Object { $_ -match '^[A-Za-z0-9._-]+$' -and $_ -ne 
 if ($remoteHost) { $remoteHost = "$remoteHost".Trim() }
 
 # ---------------------------------------------------------------- 5. Kurznamen in ~/.ssh/config
+# Ohne -Alias selbst einen Namen aussuchen lassen; Hostname und Adresse kommen wie bei -Alias dazu.
+if (-not $NoConfig -and $Alias.Count -eq 0 -and (Test-Interactive)) {
+    $suggestion = if ($remoteHost) { $remoteHost } else { $Server }
+    while ($true) {
+        Write-Host ""
+        $answer = "$(Read-Host "Eigener Kurzname für 'ssh NAME', mehrere mit Leerzeichen (Enter = ssh $suggestion genügt)")".Trim()
+        if (-not $answer) { break }
+        $wanted = @($answer -split '[\s,]+' | Where-Object { $_ })
+        $invalid = @($wanted | Where-Object { $_ -notmatch '^[A-Za-z0-9._-]+$' })
+        if ($invalid.Count -eq 0) { $Alias = $wanted; break }
+        Write-Host "Erlaubt sind Buchstaben ohne Umlaute, Ziffern, Punkt, Unterstrich und Bindestrich: $($invalid -join ', ')" -ForegroundColor Yellow
+    }
+}
 $names = @($Alias + @($remoteHost, $Server)) | Where-Object { $_ -and $_ -match '^[A-Za-z0-9._-]+$' } | Select-Object -Unique
 if (-not $NoConfig) {
     Write-Step "Kurznamen in $sshDir\config: $($names -join ', ')"
@@ -322,8 +457,16 @@ if (-not $NoConfig) {
     $previous = $ErrorActionPreference; $ErrorActionPreference = "Continue"
     & ssh -G $names[0] 2>&1 | Out-Null
     $code = $LASTEXITCODE
+    # Ein schon vergebener Name kann auf einen anderen Server zeigen – dann führt "ssh NAME" dorthin.
+    $elsewhere = @(foreach ($n in $taken) {
+        $resolved = @(& ssh -G $n 2>$null | Where-Object { "$_" -match '^hostname ' } | ForEach-Object { "$_".Substring(9).Trim() })
+        if ($resolved.Count -gt 0 -and $resolved[0] -ne $Server) { "$n -> $($resolved[0])" }
+    })
     $ErrorActionPreference = $previous
     if ($code -ne 0) { Stop-WithError "ssh kann $config nicht lesen – Inhalt und Rechte der Datei prüfen." }
+    if ($elsewhere.Count -gt 0) {
+        Write-Host "Achtung, diese Namen zeigen in $config auf einen anderen Server: $($elsewhere -join ', ') – anderen Namen wählen oder den Eintrag dort ändern." -ForegroundColor Yellow
+    }
 }
 
 # ---------------------------------------------------------------- 6. Bitwarden (optional)

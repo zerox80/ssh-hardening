@@ -16,8 +16,12 @@ Das Client-Skript
 1. nutzt deinen vorhandenen Schlüssel (`~/.ssh/id_ed25519`) oder erzeugt einen neuen,
 2. trägt ihn auf dem Server ein – **nur wenn nötig**, dafür fragt es **einmal** nach dem Server-Passwort,
 3. prüft, ob die Anmeldung danach ohne Passwort klappt,
-4. legt Kurznamen an: Danach genügt **`ssh <hostname>`** (der echte Name des Servers, ohne DNS-Eintrag),
+4. legt Kurznamen an: Danach genügt **`ssh <hostname>`** (der echte Name des Servers, ohne DNS-Eintrag) –
+   oder ein **eigener Name**, nach dem das Skript fragt (Enter übernimmt den Hostnamen),
 5. legt auf Wunsch den privaten Schlüssel für **Bitwarden** in die Zwischenablage (siehe unten).
+
+Lässt der Server **root** nicht per Passwort herein (Standard bei Debian/Ubuntu), fragt das Skript nach
+einem Benutzer mit sudo-Rechten und trägt den Schlüssel darüber ein – siehe [Als root anmelden](#als-root-anmelden-z-b-für-agents).
 
 Es lässt sich gefahrlos wiederholen: kein doppelter Eintrag, und ist der Schlüssel schon da, wird
 nicht nach dem Passwort gefragt.
@@ -49,12 +53,18 @@ bash /tmp/ssh-zugang-einrichten.sh -s SERVER -u BENUTZER
 | `-Server` | `-s` | Adresse oder Name des Servers (Pflicht) |
 | `-User` | `-u` | Benutzer auf dem Server (Pflicht) |
 | `-Port` | `-p` | SSH-Port, Standard 22 |
-| `-Alias` | `-a` | weitere Kurznamen (Hostname und Adresse kommen automatisch dazu) |
+| `-Alias` | `-a` | eigene Kurznamen (Hostname und Adresse kommen automatisch dazu); ohne die Option fragt das Skript |
 | `-KeyName` | `-k` | Name der Schlüsseldatei in `~/.ssh`, Standard `id_ed25519` |
+| `-SudoUser` | `-S` | Schlüssel über diesen Benutzer mit sudo-Rechten eintragen, z. B. für root |
 | `-Import` | `-i` | privaten Schlüssel aus der Zwischenablage übernehmen (z. B. aus Bitwarden) |
 | `-Bitwarden` | `-b` | privaten Schlüssel ohne Rückfrage für Bitwarden in die Zwischenablage |
 | `-NoBitwarden` | `-B` | nicht nach Bitwarden fragen |
 | `-NoConfig` | `-n` | `~/.ssh/config` nicht anfassen |
+
+Den Kurznamen suchst du selbst aus: Ohne `-Alias` bzw. `-a` fragt das Skript am Ende
+„Eigener Kurzname für 'ssh NAME'“ – zum Beispiel `web1`, mehrere mit Leerzeichen. Enter übernimmt den
+Hostnamen des Servers. Ist ein Name in `~/.ssh/config` schon für einen anderen Server vergeben, bleibt der
+alte Eintrag unverändert und das Skript warnt.
 
 Unter Windows setzt das Skript die Dateirechte so, wie OpenSSH es verlangt: Schlüssel und
 `~/.ssh/config` gehören nur dir (und SYSTEM). Das verhindert den Fehler *„Bad owner or permissions“*,
@@ -96,6 +106,36 @@ Liegt unter dem Standardnamen `id_ed25519` schon ein anderer Schlüssel, wird er
 der übernommene bekommt dann einen eigenen Namen wie `id_ed25519_SERVER`. Bitwarden liefert den
 Schlüssel manchmal in einer Zeile oder mit Windows-Zeilenenden – das Skript bringt ihn in die Form,
 die ssh erwartet, und prüft ihn, bevor es etwas speichert.
+
+### Als root anmelden (z. B. für Agents)
+
+Debian und Ubuntu lassen root ab Werk nicht mit Passwort herein (`PermitRootLogin prohibit-password`) –
+auch wenn das Passwort stimmt, kommt nur `Permission denied`. Mit `-User root` bzw. `-u root` fragt das
+Skript dann nach einem **Benutzer mit sudo-Rechten** und trägt den Schlüssel darüber bei root ein:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File $f -Server SERVER -User root -SudoUser BENUTZER
+```
+
+```bash
+bash /tmp/ssh-zugang-einrichten.sh -s SERVER -u root -S BENUTZER
+```
+
+Mit `-SudoUser` bzw. `-S` fragt das Skript gar nicht erst nach dem root-Passwort. Erlaubt der Server
+root überhaupt nicht (`PermitRootLogin no`), legt es `/etc/ssh/sshd_config.d/00-root-login.conf` mit
+`PermitRootLogin prohibit-password` an – root darf sich danach per **Schlüssel** anmelden, nie per
+Passwort. Danach genügt `ssh root@SERVER` bzw. der Kurzname, auch für Agents und Skripte.
+
+Gibt es keinen Benutzer mit sudo-Rechten, zeigt das Skript, was an der **Konsole** des Servers als root
+zu tun ist (root-Passwort-Login einmal erlauben, dann das Skript erneut starten):
+
+```bash
+passwd root      # nur falls root kein Passwort hat oder du es nicht kennst
+printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > /etc/ssh/sshd_config.d/00-root-login.conf
+sshd -t && (systemctl reload ssh || systemctl reload sshd)
+```
+
+Die Härtung (Schritt 2) schaltet beides wieder ab; mit `--allow-root-key` bleibt root per Schlüssel erlaubt.
 
 ## 2. Server absichern
 
@@ -176,6 +216,7 @@ sudo bash ssh-haerten.sh --user admin --firewall --open-ports "80/tcp 443/tcp" -
 | `Bad owner or permissions on …/.ssh/config` (Windows) | Client-Skript erneut starten – es setzt die Rechte richtig. |
 | `REMOTE HOST IDENTIFICATION HAS CHANGED` | Server neu installiert? Dann `ssh-keygen -R <server>`. Sonst nicht verbinden und nachfragen. |
 | `Permission denied (publickey)` beim Eintragen | Der Server erlaubt keine Passwörter mehr – Schlüssel über einen bestehenden Zugang oder die Konsole eintragen. |
+| `Permission denied, please try again` als root, obwohl das Passwort stimmt | root darf nicht per Passwort herein – mit `-SudoUser` bzw. `-S` über einen Benutzer mit sudo-Rechten eintragen ([Als root anmelden](#als-root-anmelden-z-b-für-agents)). |
 | `… hat keine vollen sudo-Rechte` | `sudo usermod -aG sudo NAME` (Debian/Ubuntu) bzw. `wheel` (Fedora/RHEL/openSUSE) |
 | Ausgesperrt | Bis zu 5 Minuten warten (Sicherheitsnetz) oder über die Konsole `sudo bash ssh-haerten.sh --undo`. |
 | Neuer Port nicht erreichbar | Firewall vor dem Server (Router, Cloud) prüfen – die kennt das Skript nicht. |
@@ -187,7 +228,8 @@ Jede Änderung läuft durch die [CI](.github/workflows/ci.yml):
 - Server-Skript auf Ubuntu 22.04/24.04, Debian 12/13, Fedora, Rocky Linux 9, AlmaLinux 9,
   openSUSE Leap 15.6 und Tumbleweed – inklusive „nicht frischer“ Server mit widersprechender
   Konfiguration, fehlender Include-Zeile, Portwechsel, Zwei-Faktor, Abbrüchen und `--undo`.
-- Ende-zu-Ende auf Ubuntu mit systemd: Bash- und PowerShell-Client gegen einen echten sshd, Härtung,
+- Ende-zu-Ende auf Ubuntu mit systemd: Bash- und PowerShell-Client gegen einen echten sshd, root über einen
+  Benutzer mit sudo (`PermitRootLogin no` vorher, danach nur per Schlüssel), Härtung,
   Sicherheitsnetz (ohne `--confirm` zurück, mit `--confirm` bleibt), fail2ban, `--undo`.
 - Windows: PowerShell 5.1 und 7, PSScriptAnalyzer, Dateirechte; macOS mit Bash 3.2.
 

@@ -7,12 +7,16 @@
 #      Bitwarden) und leert sie danach. Ist der Schlüssel auf dem Server eingetragen, ist kein Passwort nötig.
 #   1. Nutzt einen vorhandenen SSH-Schlüssel oder erzeugt einen neuen (ed25519).
 #   2. Trägt den öffentlichen Schlüssel auf dem Server ein – nur wenn nötig, dafür EINMAL das Passwort.
+#      Lässt der Server root nicht per Passwort herein, geht es über einen Benutzer mit sudo-Rechten
+#      (-S oder Rückfrage); root darf sich danach per Schlüssel anmelden.
 #   3. Prüft, ob die Anmeldung jetzt ohne Passwort klappt.
-#   4. Legt in ~/.ssh/config Kurznamen an: danach genügt "ssh <hostname>".
+#   4. Legt in ~/.ssh/config Kurznamen an: danach genügt "ssh <hostname>" – oder ein eigener Name,
+#      nach dem das Skript fragt (oder -a).
 #   5. Auf Wunsch: privaten Schlüssel für Bitwarden in die Zwischenablage, danach geleert.
 #
 # Aufruf:
-#   bash ssh-zugang-einrichten.sh -s SERVER -u BENUTZER [-p 22] [-a kurzname] [-k id_ed25519] [-i] [-b|-B] [-n]
+#   bash ssh-zugang-einrichten.sh -s SERVER -u BENUTZER [-p 22] [-a kurzname] [-k id_ed25519] [-S sudo-benutzer] [-i] [-b|-B] [-n]
+#     -S  Schlüssel über diesen Benutzer (sudo) eintragen, z. B. für -u root
 #     -i  privaten Schlüssel aus der Zwischenablage übernehmen (z. B. aus Bitwarden)
 #     -b  Schlüssel ohne Rückfrage für Bitwarden in die Zwischenablage   -B  nicht nach Bitwarden fragen
 #     -n  ~/.ssh/config nicht anfassen
@@ -25,24 +29,27 @@ server=""
 user_name=""
 port=22
 aliases=()
+alias_given=0
 key_name="id_ed25519"
 key_given=0
+sudo_user=""
 import_key=0
 bitwarden="ask"
 no_config=0
 
 usage() {
-  echo "Aufruf: $0 -s <server> -u <benutzer> [-p <port>] [-a <kurzname>]... [-k <schlüsselname>] [-i] [-b|-B] [-n]" >&2
+  echo "Aufruf: $0 -s <server> -u <benutzer> [-p <port>] [-a <kurzname>]... [-k <schlüsselname>] [-S <sudo-benutzer>] [-i] [-b|-B] [-n]" >&2
   exit 2
 }
 
-while getopts "s:u:p:a:k:ibBnh" opt; do
+while getopts "s:u:p:a:k:S:ibBnh" opt; do
   case "$opt" in
     s) server="$OPTARG" ;;
     u) user_name="$OPTARG" ;;
     p) port="$OPTARG" ;;
-    a) aliases+=("$OPTARG") ;;
+    a) aliases+=("$OPTARG"); alias_given=1 ;;
     k) key_name="$OPTARG"; key_given=1 ;;
+    S) sudo_user="$OPTARG" ;;
     i) import_key=1 ;;
     b) bitwarden="yes" ;;
     B) bitwarden="no" ;;
@@ -134,6 +141,100 @@ key_opts=(-i "$key" -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInt
 # Wird absichtlich erst auf dem Server ausgeführt (SC2029 betrifft das hier nicht).
 probe='echo schluessel-ok; hostname -s 2>/dev/null || uname -n'
 
+# Läuft auf dem Server als root (über sudo): trägt den Schlüssel für @USER@ ein und erlaubt root, falls
+# nötig, die Anmeldung per Schlüssel (PermitRootLogin prohibit-password – nie per Passwort).
+# Gleicher Text wie in ssh-zugang-einrichten.ps1. Alles steckt in main(), damit sh das Skript ganz gelesen
+# hat, bevor etwas läuft – es kommt über die Standardeingabe.
+sudo_script() {
+  cat <<'EOF'
+set -e
+root_login() {
+  "$sshd" -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null | awk 'tolower($1) == "permitrootlogin" { print $2 }'
+}
+main() {
+  u='@USER@'
+  k=$(echo '@KEY64@' | base64 -d)
+  h=$(getent passwd "$u" | cut -d: -f6)
+  if [ -z "$h" ]; then echo "ABBRUCH: Benutzer $u gibt es auf dem Server nicht." >&2; exit 1; fi
+  f="$h/.ssh/authorized_keys"
+  umask 077
+  mkdir -p "$h/.ssh"
+  touch "$f"
+  if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then echo >> "$f"; fi
+  grep -qxF -e "$k" "$f" || printf '%s\n' "$k" >> "$f"
+  chmod 700 "$h/.ssh"
+  chmod 600 "$f"
+  chown "$u:$(id -gn "$u")" "$h/.ssh" "$f"
+  if command -v restorecon >/dev/null 2>&1; then restorecon -R "$h/.ssh" || true; fi
+  echo "Schlüssel für $u eingetragen."
+  [ "$u" = root ] || return 0
+  sshd=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
+  case "$(root_login)" in
+    yes|prohibit-password|without-password) echo "root darf sich per Schlüssel anmelden."; return 0 ;;
+  esac
+  conf=/etc/ssh/sshd_config.d/00-root-login.conf
+  mkdir -p /etc/ssh/sshd_config.d
+  printf '%s\n' '# Angelegt von ssh-zugang-einrichten (ssh-hardening): root darf sich per Schlüssel anmelden.' 'PermitRootLogin prohibit-password' > "$conf"
+  if ! "$sshd" -t; then
+    rm -f "$conf"
+    echo "ABBRUCH: sshd -t meldet Fehler – $conf wieder entfernt." >&2
+    exit 1
+  fi
+  case "$(root_login)" in
+    yes|prohibit-password|without-password) ;;
+    *)
+      rm -f "$conf"
+      echo "ABBRUCH: root bleibt gesperrt (PermitRootLogin $(root_login)). Vermutlich fehlt in /etc/ssh/sshd_config die Zeile 'Include /etc/ssh/sshd_config.d/*.conf' oder ein Match-Block setzt den Wert – dort 'PermitRootLogin prohibit-password' eintragen." >&2
+      exit 1 ;;
+  esac
+  if command -v systemctl >/dev/null 2>&1; then
+    for s in ssh sshd; do
+      if systemctl is-active --quiet "$s"; then
+        systemctl reload "$s" || systemctl restart "$s" || echo "Achtung: $s ließ sich nicht neu laden." >&2
+        break
+      fi
+    done
+  else
+    service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || echo "Achtung: sshd bitte von Hand neu laden." >&2
+  fi
+  echo "root darf sich jetzt per Schlüssel anmelden ($conf)."
+}
+main </dev/null
+EOF
+}
+
+# Was an der Server-Konsole hilft, wenn root nicht per Passwort herein darf und es keinen sudo-Benutzer gibt.
+root_console_hint() {
+  cat <<'EOF'
+Ohne sudo-Benutzer: auf dem Server an der Konsole als root ausführen, danach dieses Skript erneut starten:
+  passwd root      # nur falls root kein Passwort hat oder du es nicht kennst
+  printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > /etc/ssh/sshd_config.d/00-root-login.conf
+  sshd -t && (systemctl reload ssh || systemctl reload sshd)
+Mit einem Benutzer mit sudo-Rechten geht es ohne Konsole: -S NAME
+EOF
+}
+
+# Schlüssel über einen anderen Benutzer mit sudo-Rechten für $user_name eintragen. Das Skript für den
+# Server reist Base64-kodiert in der Befehlszeile – die Standardeingabe bleibt frei für sudo.
+install_via_sudo() { # Benutzer mit sudo-Rechten
+  local helper="$1" name_re='^[A-Za-z0-9._][A-Za-z0-9._-]*$' key64 script encoded
+  [[ "$helper" =~ $name_re ]] || fail "Ungültiger Benutzername für -S: '$helper'"
+  [[ "$user_name" =~ $name_re ]] || fail "Benutzername '$user_name' lässt sich über sudo nicht eintragen."
+  [[ "$helper" != "$user_name" ]] || fail "-S muss ein anderer Benutzer sein als -u."
+  key64=$(head -n 1 "$key.pub" | tr -d '\r\n' | base64 | tr -d '\n')
+  script=$(sudo_script)
+  script=${script//@USER@/$user_name}
+  script=${script//@KEY64@/$key64}
+  encoded=$(printf '%s\n' "$script" | base64 | tr -d '\n')
+  step "Schlüssel über $helper@$server (sudo) für $user_name eintragen"
+  echo "Jetzt das Passwort von $helper eingeben, falls gefragt – erst für die Anmeldung, dann für sudo."
+  # -i: hat der Helfer denselben Schlüssel schon, klappt seine Anmeldung ohne Passwort.
+  ssh "${base[@]}" -t -i "$key" "$helper@$server" "echo $encoded | base64 -d | sudo sh" \
+    || fail "Eintragen über $helper fehlgeschlagen. Häufige Gründe: falsches Passwort, $helper hat keine sudo-Rechte (Debian/Ubuntu: usermod -aG sudo $helper, Fedora/RHEL: usermod -aG wheel $helper) oder die Meldung darüber."
+  # sshd hat eventuell gerade neu geladen
+  sleep 1
+}
+
 # ---------------------------------------------------------------- 0. Schlüssel aus der Zwischenablage
 import_text=""
 clip_tool=""
@@ -215,16 +316,32 @@ if (( first_code == 0 )) && grep -qx "schluessel-ok" <<<"$first"; then
   printf '\033[32mDer Schlüssel ist auf dem Server schon eingetragen – kein Passwort nötig.\033[0m\n'
   out="$first"
 else
-  # ------------------------------------------------------------ 3. Auf den Server kopieren
-  step "Öffentlichen Schlüssel auf $target eintragen"
-  echo "Jetzt das PASSWORT des Server-Benutzers eingeben (nur dieses eine Mal):"
-  remote='umask 077; mkdir -p ~/.ssh; tr -d '"'"'\r'"'"' > ~/.ssh/.ssh-hardening-neu; touch ~/.ssh/authorized_keys; '
-  remote+='grep -qxFf ~/.ssh/.ssh-hardening-neu ~/.ssh/authorized_keys || cat ~/.ssh/.ssh-hardening-neu >> ~/.ssh/authorized_keys; '
-  remote+='rm -f ~/.ssh/.ssh-hardening-neu; chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys; '
-  remote+='command -v restorecon >/dev/null 2>&1 && restorecon -R ~/.ssh; echo eingetragen'
-  ssh "${base[@]}" -o PubkeyAuthentication=no -o PreferredAuthentications=keyboard-interactive,password \
-    "$target" "$remote" < "$key.pub" \
-    || fail "Eintragen fehlgeschlagen. Häufige Gründe: falsches Passwort oder Benutzer; der Server erlaubt keine Passwörter mehr (dann den Schlüssel über einen bestehenden Zugang oder die Konsole eintragen)."
+  installed=0
+  if [[ -z "$sudo_user" ]]; then
+    # ---------------------------------------------------------- 3. Auf den Server kopieren
+    step "Öffentlichen Schlüssel auf $target eintragen"
+    echo "Jetzt das PASSWORT des Server-Benutzers eingeben (nur dieses eine Mal):"
+    remote='umask 077; mkdir -p ~/.ssh; tr -d '"'"'\r'"'"' > ~/.ssh/.ssh-hardening-neu; touch ~/.ssh/authorized_keys; '
+    remote+='grep -qxFf ~/.ssh/.ssh-hardening-neu ~/.ssh/authorized_keys || cat ~/.ssh/.ssh-hardening-neu >> ~/.ssh/authorized_keys; '
+    remote+='rm -f ~/.ssh/.ssh-hardening-neu; chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys; '
+    remote+='command -v restorecon >/dev/null 2>&1 && restorecon -R ~/.ssh; echo eingetragen'
+    if ssh "${base[@]}" -o PubkeyAuthentication=no -o PreferredAuthentications=keyboard-interactive,password \
+         "$target" "$remote" < "$key.pub"; then
+      installed=1
+    elif [[ "$user_name" != root ]]; then
+      fail "Eintragen fehlgeschlagen. Häufige Gründe: falsches Passwort oder Benutzer; der Server erlaubt keine Passwörter mehr (dann den Schlüssel über einen bestehenden Zugang oder die Konsole eintragen)."
+    else
+      # Debian/Ubuntu lassen root ab Werk nicht per Passwort herein (PermitRootLogin prohibit-password).
+      printf '\n\033[33mroot kam nicht mit Passwort herein: entweder war das Passwort falsch, oder der Server erlaubt root keine Anmeldung per Passwort (Standard bei Debian/Ubuntu).\033[0m\n'
+      echo "Ausweg: den Schlüssel über einen Benutzer mit sudo-Rechten für root eintragen. root darf sich danach per Schlüssel anmelden."
+      if interactive; then
+        read -r -p "Benutzer mit sudo-Rechten auf $server (Enter = abbrechen): " sudo_user || sudo_user=""
+      fi
+      [[ -n "$sudo_user" ]] || fail "Schlüssel für root nicht eingetragen.
+$(root_console_hint)"
+    fi
+  fi
+  (( installed )) || install_via_sudo "$sudo_user"
 
   # ------------------------------------------------------------ 4. Testen
   step "Anmeldung ohne Passwort testen"
@@ -236,6 +353,21 @@ printf '\033[32mAnmeldung mit Schlüssel klappt.\033[0m\n'
 remote_host=$(grep -E '^[A-Za-z0-9._-]+$' <<<"$out" | grep -vx "schluessel-ok" | tail -n 1 || true)
 
 # ---------------------------------------------------------------- 5. Kurznamen in ~/.ssh/config
+# Ohne -a selbst einen Namen aussuchen lassen; Hostname und Adresse kommen wie bei -a dazu.
+if (( ! no_config && ! alias_given )) && interactive; then
+  suggestion="${remote_host:-$server}"
+  while true; do
+    echo ""
+    read -r -p "Eigener Kurzname für 'ssh NAME', mehrere mit Leerzeichen (Enter = ssh $suggestion genügt): " answer || answer=""
+    # Leere Eingabe zuerst prüfen: ein leeres Array mit set -u mögen ältere Bash-Versionen nicht.
+    [[ -n "${answer//[[:space:],]/}" ]] || break
+    read -r -a wanted <<<"$(printf '%s' "$answer" | tr ',' ' ')" || true
+    invalid=""
+    for n in "${wanted[@]}"; do [[ "$n" =~ ^[A-Za-z0-9._-]+$ ]] || invalid+="$n "; done
+    if [[ -z "$invalid" ]]; then aliases+=("${wanted[@]}"); break; fi
+    echo "Erlaubt sind Buchstaben ohne Umlaute, Ziffern, Punkt, Unterstrich und Bindestrich: $invalid"
+  done
+fi
 names=()
 for n in "${aliases[@]+"${aliases[@]}"}" "$remote_host" "$server"; do
   [[ -n "$n" && "$n" =~ ^[A-Za-z0-9._-]+$ ]] || continue
@@ -247,10 +379,16 @@ if (( ! no_config )); then
   touch "$config"
   chmod 600 "$config"
   free=()
+  server_lc=$(printf '%s' "$server" | tr '[:upper:]' '[:lower:]')
   for n in "${names[@]}"; do
     pattern=$(printf '%s' "$n" | sed 's/[.]/\\./g')
     if grep -Eqi "^[[:space:]]*Host[[:space:]]+(.*[[:space:]])?${pattern}([[:space:]]|$)" "$config"; then
       echo "Schon vorhanden und nicht verändert: $n"
+      # Ein schon vergebener Name kann auf einen anderen Server zeigen – dann führt "ssh NAME" dorthin.
+      resolved=$(ssh -G "$n" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }' | tr '[:upper:]' '[:lower:]' || true)
+      if [[ -n "$resolved" && "$resolved" != "$server_lc" ]]; then
+        printf '\033[33mAchtung: "%s" zeigt in %s auf %s – anderen Namen wählen oder den Eintrag dort ändern.\033[0m\n' "$n" "$config" "$resolved"
+      fi
     else
       free+=("$n")
     fi
