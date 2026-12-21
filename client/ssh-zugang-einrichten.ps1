@@ -19,6 +19,9 @@
   https://github.com/zerox80/ssh-hardening
 
 .EXAMPLE
+  # Ohne Parameter: das Skript fragt nach Server und Benutzer.
+  powershell -ExecutionPolicy Bypass -File .\ssh-zugang-einrichten.ps1
+.EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\ssh-zugang-einrichten.ps1 -Server 192.0.2.10 -User admin
 .EXAMPLE
   .\ssh-zugang-einrichten.ps1 -Server server.example.org -User admin -Port 2222 -Alias web1 -Bitwarden
@@ -32,8 +35,9 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [string] $Server,
-    [Parameter(Mandatory)] [string] $User,
+    # Fehlen -Server oder -User, fragt das Skript im Terminal danach.
+    [string] $Server = "",
+    [string] $User = "",
     [ValidateRange(1, 65535)] [int] $Port = 22,
     # Eigene Kurznamen; der echte Hostname des Servers und die Adresse kommen automatisch dazu.
     # Ohne -Alias fragt das Skript im Terminal nach einem Namen.
@@ -260,6 +264,17 @@ function Install-KeyViaSudo([string] $helper) {
     # sshd hat eventuell gerade neu geladen
     Start-Sleep -Seconds 1
 }
+
+# ---------------------------------------------------------------- Server und Benutzer
+# Eigene Rückfrage statt der knappen Abfrage, die PowerShell bei Pflichtparametern zeigt.
+$Server = $Server.Trim()
+$User = $User.Trim()
+if (Test-Interactive) {
+    while (-not $Server) { $Server = "$(Read-Host "Server (Adresse oder Name)")".Trim() }
+    while (-not $User) { $User = "$(Read-Host "Benutzer auf dem Server (z. B. root)")".Trim() }
+}
+if (-not $Server) { Stop-WithError "Kein Server angegeben: -Server ADRESSE" }
+if (-not $User) { Stop-WithError "Kein Benutzer angegeben: -User NAME" }
 
 # ---------------------------------------------------------------- OpenSSH vorhanden?
 Write-Step "OpenSSH-Client prüfen"
