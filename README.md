@@ -50,8 +50,8 @@ bash /tmp/ssh-zugang-einrichten.sh -s SERVER -u BENUTZER
 
 | Windows | Linux/macOS | Bedeutung |
 |---|---|---|
-| `-Server` | `-s` | Adresse oder Name des Servers (Pflicht) |
-| `-User` | `-u` | Benutzer auf dem Server (Pflicht) |
+| `-Server` | `-s` | Adresse oder Name des Servers; fehlt die Option, fragt das Skript |
+| `-User` | `-u` | Benutzer auf dem Server; fehlt die Option, fragt das Skript |
 | `-Port` | `-p` | SSH-Port, Standard 22 |
 | `-Alias` | `-a` | eigene Kurznamen (Hostname und Adresse kommen automatisch dazu); ohne die Option fragt das Skript |
 | `-KeyName` | `-k` | Name der Schlüsseldatei in `~/.ssh`, Standard `id_ed25519` |
